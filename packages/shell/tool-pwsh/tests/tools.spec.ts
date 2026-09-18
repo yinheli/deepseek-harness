@@ -695,7 +695,7 @@ describe('sandbox escalation through ctx.approval', () => {
     expect(bash.modes).toEqual([])
   })
 
-  it('rejects injected escalation without a sandbox and keeps the current mode for a weaker escalation without prompting', async () => {
+  it('rejects injected escalation without a sandbox, keeps the current mode for redundant or weaker requests, and fails closed on unknown modes', async () => {
     const plain = await setup()
     const { command, description, sandbox_permissions, justification } = escalate
     for (const args of [escalate, { command, description, sandbox_permissions }, { command, description, justification }]) {
@@ -707,9 +707,15 @@ describe('sandbox escalation through ctx.approval', () => {
     const { ctx, bash } = await setupSandboxed(true)
     const prompted = vi.fn()
     ctx.on('approval/request', () => { prompted(); return Promise.resolve<ApprovalOutcome>('allowed-once') })
-    const result = await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: 'workspace-write' }, sandboxAgent('danger-full-access'))
-    expect(result.isError, text(result)).toBe(false)
+    const weaker = await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: 'workspace-write' }, sandboxAgent('danger-full-access'))
+    expect(weaker.isError, text(weaker)).toBe(false)
     expect(bash.modes).toEqual(['danger-full-access'])
+
+    const blank = await call(ctx, 'pwsh', { ...escalate, justification: '' }, sandboxAgent('workspace-write'))
+    const missing = await call(ctx, 'pwsh', { command: 'Write-Output ok', description: 'test escalation', sandbox_permissions: 'workspace-write' }, sandboxAgent('workspace-write'))
+    expect(blank.isError).toBe(false)
+    expect(missing.isError).toBe(false)
+    expect(bash.modes).toEqual(['danger-full-access', 'workspace-write', 'workspace-write'])
     expect(prompted).not.toHaveBeenCalled()
 
     const malformed = sandboxAgent()

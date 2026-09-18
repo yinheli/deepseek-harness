@@ -1,11 +1,11 @@
 /**
  * The escalation vocabulary and choreography shared by every sandbox-enforcing
  * tool family (`@deepseek-ai/dsh-tool-bash`, `@deepseek-ai/dsh-tool-fs`): the
- * widening ladder, the argument-pairing validation, the model-facing
- * denial/hint markers, and {@link approveEscalation} — the ordered fail-closed
- * sequence that resolves a `sandbox_permissions` request through a
- * user-approval channel BEFORE anything executes. One home keeps the two
- * families' approval ordering and verbatim error texts from drifting apart.
+ * widening ladder, redundant same-or-weaker handling, the argument-pairing
+ * validation, the model-facing denial/hint markers, and
+ * {@link approveEscalation} — the ordered sequence that resolves optional
+ * `sandbox_permissions` arguments before anything executes. One home keeps the
+ * tool families' approval ordering and verbatim error texts aligned.
  *
  * The channel is a minimal STRUCTURAL function shape ({@link EscalationAsk}),
  * not the approval service type: the tool layer — which owns the agent, the
@@ -183,12 +183,12 @@ export interface EscalationApproval<A = object, C = string> {
   signal?: AbortSignal
 }
 
-/** One escalation request, as {@link approveEscalation} judges it. */
+/** One optional escalation request, as {@link approveEscalation} judges it. */
 export interface EscalationRequest {
-  /** The requested target mode (schema-pinned to {@link ESCALATION_TARGETS} when advertised). */
-  requestedMode: string
-  /** The model's one-sentence reason, shown verbatim to the user inside the audit reason. */
-  justification: string
+  /** The requested target mode, if the model supplied `sandbox_permissions` (schema-pinned to {@link ESCALATION_TARGETS} when advertised). */
+  requestedMode?: string | undefined
+  /** The model's reason, required and shown verbatim only for a genuine widening. */
+  justification?: string | undefined
   /** The call's effective mode (session override ?? composition default); requesting it or a weaker mode needs no approval. */
   effectiveMode: SandboxMode
   /** The family's noun for the escalated action in user-facing texts (`command` for bash, `operation` for fs). */
@@ -196,20 +196,24 @@ export interface EscalationRequest {
 }
 
 /**
- * Resolve a sandbox permission request before execution. The sandbox never
- * narrows a call: a target that is the call's effective mode or weaker is a
- * no-op that returns the effective mode without approval. A strictly wider
- * mode requires approval and applies only to this call. Unknown modes,
- * missing approval services or agents for widening, and non-grant outcomes
- * throw {@link SandboxEscalationError} before execution; a `cancelled`
+ * Resolve optional sandbox-escalation arguments before anything executes. The
+ * sandbox never narrows a call: a target that is the call's effective mode or
+ * weaker is a no-op that returns the effective mode without validating a
+ * justification or asking approval. A strictly wider mode requires the paired
+ * non-empty justification, strict-wider proof, and approval, and applies only
+ * to this call. Orphan justification, unknown targets, missing approval
+ * services or agents for widening, and non-grant outcomes throw
+ * {@link SandboxEscalationError} before execution; a `cancelled`
  * outcome while `approval.signal` is aborted rethrows the signal's reason.
- * @param request - the escalation to judge (see {@link EscalationRequest}).
+ * @param request - the optional escalation arguments (see {@link EscalationRequest}).
  * @param approval - the approval ingredients the tool holds (see {@link EscalationApproval}).
- * @returns the granted mode, consumed by the one call that asked.
+ * @returns the effective mode for a redundant request or the approved wider mode.
  */
 export async function approveEscalation<A, C>(request: EscalationRequest, approval: EscalationApproval<A, C>): Promise<SandboxMode> {
   const { requestedMode: mode, effectiveMode, justification, subject } = request
-  if (mode === effectiveMode || (WIDER_MODES[mode] ?? []).includes(effectiveMode)) return effectiveMode
+  if (mode === effectiveMode || (mode !== undefined && (WIDER_MODES[mode] ?? []).includes(effectiveMode))) return effectiveMode
+  validateEscalationArgs(mode, justification)
+  if (mode === undefined) return effectiveMode
   // Widening is an EXECUTION check against the call's effective mode —
   // deliberately not a schema constraint (the enum is the closed target
   // vocabulary; the effective mode is per-call truth).
@@ -238,12 +242,14 @@ export async function approveEscalation<A, C>(request: EscalationRequest, approv
     toolName: approval.toolName,
     callId: approval.callId,
     reason: `escalate sandbox to ${mode}: ${justification}`,
-    displayReason: escalationDisplayReason(mode, justification),
+    // validateEscalationArgs rejected a widening request without its paired
+    // justification, so the audit texts always render a non-empty sentence.
+    displayReason: escalationDisplayReason(mode, justification as string),
     ...approval.signal ? { signal: approval.signal } : {},
   })
   switch (outcome) {
-    // The schema enum already pinned `mode` to the closed target vocabulary;
-    // the check above proved it is strictly wider.
+    // Schema validation pinned `mode` to the closed target vocabulary, and the
+    // check above proved it is strictly wider.
     case 'allowed-once': return mode as SandboxMode
     case 'rejected':
       throw new SandboxEscalationError(
